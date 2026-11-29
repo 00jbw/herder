@@ -26,11 +26,14 @@ import java.util.zip.GZIPInputStream
  * (This is the checksum pinning llama-android lacked.)
  */
 object Backend {
-    // Bumped b12110 → b12359 at Brian's call on 2026-11-14: b12359
-    // (published 2026-11-13) is the build the llama.cpp v1.0.0 tag
-    // points at — the first 1.x line, ggml 1.0.0. Both tarball
-    // layouts verified unchanged from b12110 before the pin swap
-    // (standard flat, Snapdragon bin/+lib/).
+    // Bumped b12359 → b12774 at Brian's call on 2026-11-28: b12774
+    // is the build the llama.cpp v1.1.0 tag points at — tag and
+    // build resolve to the same commit (17152752); v1.1.0 was
+    // published 2026-11-26. Both tarball layouts verified
+    // unchanged from b12359 before the pin swap (standard flat
+    // with its seven runtime-selected libggml-cpu variants,
+    // Snapdragon bin/+lib/), and both SHA-256 pins below match
+    // the digests GitHub publishes for the b12774 release assets.
     //
     // v0.2.2 finding (onn gate, 2026-11-09): the SNAPDRAGON tarball is
     // built for high-end Kryo cores — its single libggml-cpu.so carries
@@ -49,13 +52,13 @@ object Backend {
     // verified on the onn. Herder therefore defaults to STANDARD on
     // every device; the Snapdragon variant remains selectable only as
     // an experiment for CPUs that actually have dot-product support.
-    const val BUILD_TAG = "b12359"
+    const val BUILD_TAG = "b12774"
 
-    /** The semantic version the pinned build belongs to: b12359 IS
-     *  llama.cpp v1.0.0 (the v1.0.0 tag points at the b12359
+    /** The semantic version the pinned build belongs to: b12774 IS
+     *  llama.cpp v1.1.0 (the v1.1.0 tag points at the b12774
      *  release). Shown on the Backend card's title line,
      *  right-flushed (v0.2.8 cosmetic). */
-    const val BUILD_VERSION = "v1.0.0"
+    const val BUILD_VERSION = "v1.1.0"
 
     data class Variant(
         val id: String,
@@ -88,15 +91,15 @@ object Backend {
     val STANDARD = Variant(
         id = "arm64",
         label = "Standard ARM64",
-        sha256 = "a2a0a953dfd671c3067f3979b62ce07fc875363a014e16612fee64ff9a044d7b",
-        sizeBytes = 78_869_336L,
+        sha256 = "5d63f9a6669b24fea23a592bd49e840522c82895ed9830b4da4187d3a42113f6",
+        sizeBytes = 82_934_753L,
     )
 
     val SNAPDRAGON = Variant(
         id = "snapdragon",
         label = "Snapdragon (Hexagon) — experimental",
-        sha256 = "8183b26d575a74fbc3ea75214669b622eb01b309013b0349814f7bad4dfe01e1",
-        sizeBytes = 65_594_200L,
+        sha256 = "c427838328f64e87c83752c6d60b67db73e0055b4c54004219070a9e81084e43",
+        sizeBytes = 71_033_237L,
     )
 
     val VARIANTS = listOf(STANDARD, SNAPDRAGON)

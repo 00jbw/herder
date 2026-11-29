@@ -129,10 +129,15 @@ class ServerService : Service() {
 
                 // Guru extra arguments (Settings) ride AFTER the
                 // managed ones: Herder always owns the binary, model,
-                // host, port, context, threads and --jinja — the
-                // extras can only add flags. A repeated flag is
-                // llama-server's own affair, exactly as on a hand-typed
-                // command line.
+                // host, port, context, threads, --jinja and
+                // --ui-agent — the extras can only add flags. A
+                // repeated flag is llama-server's own affair, exactly
+                // as on a hand-typed command line.
+                //
+                // --ui-agent restores Llama Chat's agent mode, which
+                // llama.cpp v1.1.0 gates off by default: browser-side
+                // tools and MCP servers the browser reaches itself,
+                // nothing enabled on the server.
                 val extraArgs = prefs.getString(PREF_KEY_EXTRA_ARGS, "")
                     ?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: emptyList()
                 val command = listOf(
@@ -143,6 +148,7 @@ class ServerService : Service() {
                     "-c", contextSize.toString(),
                     "-t", threads.toString(),
                     "--jinja",
+                    "--ui-agent",
                 ) + extraArgs
 
                 val backendDir = binary.parentFile!!

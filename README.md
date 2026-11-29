@@ -12,11 +12,15 @@ downloads you start.
 
 ## Features
 
-- **Verified backend.** llama.cpp v1.0.0 (build b12359) is downloaded from the
+- **Verified backend.** llama.cpp v1.1.0 (build b12774) is downloaded from the
   ggml-org releases and checked against a compiled-in SHA-256 before anything
   is extracted or run. The standard ARM64 build works on any arm64 device; a
   Snapdragon (Hexagon) build is offered as an experimental option for capable
   hardware.
+- **Agent mode on.** The web UI's agent mode (MCP servers and browser
+  tools) is enabled by default. llama.cpp v1.1.0 gates it off, so Herder
+  starts the server with `--ui-agent`; the flag enables browser-side tools
+  only — nothing extra runs on the server.
 - **Verified models.** One-tap downloads of Qwen3.5 0.8B, 2B and 4B
   (UD-Q4_K_XL), each SHA-256-verified, with a memory-fit check before install.
   You can also import your own `.gguf` files.
@@ -36,7 +40,7 @@ downloads you start.
 
 ## Install
 
-Download `Herder-v0.3.5-arm64.apk` from the
+Download `Herder-v0.3.7-arm64.apk` from the
 [Releases](https://github.com/00jbw/herder/releases) page and install it
 (sideload). Release APKs are signed with the Herder release key:
 
