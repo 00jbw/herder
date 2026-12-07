@@ -12,22 +12,28 @@ downloads you start.
 
 ## Features
 
-- **Verified backend.** llama.cpp v1.1.0 (build b12774) is downloaded from the
+- **Verified backend.** llama.cpp v1.1.1 (build b12977) is downloaded from the
   ggml-org releases and checked against a compiled-in SHA-256 before anything
   is extracted or run. The standard ARM64 build works on any arm64 device; a
-  Snapdragon (Hexagon) build is offered as an experimental option for capable
-  hardware.
+  Snapdragon (Hexagon) build is offered as an experimental option, only on
+  devices whose processor can actually run it — on other hardware the option
+  is disabled, with the reason shown.
 - **Agent mode on.** The web UI's agent mode (MCP servers and browser
-  tools) is enabled by default. llama.cpp v1.1.0 gates it off, so Herder
+  tools) is enabled by default. llama.cpp gates it off, so Herder
   starts the server with `--ui-agent`; the flag enables browser-side tools
   only — nothing extra runs on the server.
+- **Status tab.** At Expert and Guru, a live view of the running server:
+  model, context size, per-slot state, sampling defaults, device RAM, and the
+  KV cache size computed from the model's own geometry.
 - **Verified models.** One-tap downloads of Qwen3.5 0.8B, 2B and 4B
   (UD-Q4_K_XL), each SHA-256-verified, with a memory-fit check before install.
   You can also import your own `.gguf` files.
 - **Operational levels.** Basic, Expert and Guru, set from the menu. Basic
-  just runs the server. Expert adds a custom backend build (you confirm its
-  SHA-256 before it installs) and optional server-log-to-file, which is off by
-  default. Guru adds extra `llama-server` arguments.
+  just runs the server. Expert adds the Status tab, backend variant choice, a
+  custom backend build (you confirm its SHA-256 before it installs) and
+  optional server-log-to-file, which is off by default. Guru adds extra
+  `llama-server` arguments. The Chat tab is always the rightmost tab, whatever
+  the level.
 - **Housekeeping.** Superseded backend downloads and partial model files can
   be cleaned up in one tap.
 - **Small.** The app itself is about 270 KB; the backend and models are
@@ -40,7 +46,7 @@ downloads you start.
 
 ## Install
 
-Download `Herder-v0.3.7-arm64.apk` from the
+Download `Herder-v0.3.9-arm64.apk` from the
 [Releases](https://github.com/00jbw/herder/releases) page and install it
 (sideload). Release APKs are signed with the Herder release key:
 

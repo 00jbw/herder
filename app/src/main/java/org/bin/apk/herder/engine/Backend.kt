@@ -26,6 +26,24 @@ import java.util.zip.GZIPInputStream
  * (This is the checksum pinning llama-android lacked.)
  */
 object Backend {
+    // Bumped b12774 → b12977 at Brian's call on 2026-12-05: b12977
+    // is the build the llama.cpp v1.1.1 tag points at — tag and
+    // build resolve to the same commit (1579b02); v1.1.1 was
+    // published 2026-12-04. The pre-bump homework was done: the
+    // server README's flag surface is unchanged between the two
+    // builds (a 48-line diff — sampling aliases and MCP
+    // presentation only). In particular the built-in server-side
+    // tools, the shell among them, remain behind --tools in both
+    // builds, and Herder does not pass --tools, so 1.1.1's new
+    // background tasks for the shell tool never reach Herder's
+    // configuration; --ui-agent's meaning is untouched, and the
+    // /props and /slots documentation did not change. Both
+    // tarball layouts verified unchanged from b12774 (Standard
+    // flat with its seven runtime-selected libggml-cpu variants,
+    // Snapdragon bin/+lib/), and both SHA-256 pins below match
+    // the digests GitHub publishes for the b12977 assets, taken
+    // from the actual downloads.
+    //
     // Bumped b12359 → b12774 at Brian's call on 2026-11-28: b12774
     // is the build the llama.cpp v1.1.0 tag points at — tag and
     // build resolve to the same commit (17152752); v1.1.0 was
@@ -52,13 +70,13 @@ object Backend {
     // verified on the onn. Herder therefore defaults to STANDARD on
     // every device; the Snapdragon variant remains selectable only as
     // an experiment for CPUs that actually have dot-product support.
-    const val BUILD_TAG = "b12774"
+    const val BUILD_TAG = "b12977"
 
-    /** The semantic version the pinned build belongs to: b12774 IS
-     *  llama.cpp v1.1.0 (the v1.1.0 tag points at the b12774
+    /** The semantic version the pinned build belongs to: b12977 IS
+     *  llama.cpp v1.1.1 (the v1.1.1 tag points at the b12977
      *  release). Shown on the Backend card's title line,
      *  right-flushed (v0.2.8 cosmetic). */
-    const val BUILD_VERSION = "v1.1.0"
+    const val BUILD_VERSION = "v1.1.1"
 
     data class Variant(
         val id: String,
@@ -91,15 +109,15 @@ object Backend {
     val STANDARD = Variant(
         id = "arm64",
         label = "Standard ARM64",
-        sha256 = "5d63f9a6669b24fea23a592bd49e840522c82895ed9830b4da4187d3a42113f6",
-        sizeBytes = 82_934_753L,
+        sha256 = "e3d3d0f3a643a3ede58be8d9d9dfde936fdaa61f589c6d9f62d7e0f22aa6dd27",
+        sizeBytes = 84_114_330L,
     )
 
     val SNAPDRAGON = Variant(
         id = "snapdragon",
         label = "Snapdragon (Hexagon) — experimental",
-        sha256 = "c427838328f64e87c83752c6d60b67db73e0055b4c54004219070a9e81084e43",
-        sizeBytes = 71_033_237L,
+        sha256 = "bf7fc2c1babfb5e51e0d4ead55936a5aa3a2e8376f779f35fdf10e9d57511397",
+        sizeBytes = 72_231_976L,
     )
 
     val VARIANTS = listOf(STANDARD, SNAPDRAGON)
@@ -130,6 +148,62 @@ object Backend {
      * itself and picks a matching library at runtime.
      */
     fun detectDefaultVariant(): Variant = STANDARD
+
+    /** The SoC manufacturer as Android reports it (API 31+), or
+     *  null on older versions or when the device doesn't say. */
+    fun socManufacturer(): String? =
+        if (Build.VERSION.SDK_INT >= 31) {
+            Build.SOC_MANUFACTURER?.takeIf { it.isNotBlank() && !it.equals("unknown", ignoreCase = true) }
+        } else {
+            null
+        }
+
+    private val cpuInfoText: String? by lazy {
+        runCatching { File("/proc/cpuinfo").readText() }.getOrNull()
+    }
+
+    /**
+     * Whether this device's SoC is Qualcomm's. The reported
+     * manufacturer is the primary signal; older devices fall back
+     * to the board name and cpuinfo's Hardware line. Used only to
+     * gate the Snapdragon variant's availability — never to pick
+     * a default (see detectDefaultVariant).
+     */
+    fun isQualcommSoc(): Boolean {
+        socManufacturer()?.let { return it.contains("Qualcomm", ignoreCase = true) }
+        if (Build.HARDWARE.contains("qcom", ignoreCase = true)) return true
+        val info = cpuInfoText ?: return false
+        return info.lineSequence().any {
+            it.startsWith("Hardware") && it.contains("Qualcomm", ignoreCase = true)
+        }
+    }
+
+    /**
+     * Whether the CPU implements the dot-product instructions
+     * (FEAT_DOTPROD — "asimddp" in the cpuinfo Features line) the
+     * Snapdragon build's CPU library assumes unconditionally.
+     */
+    fun cpuHasDotProduct(): Boolean = cpuInfoText?.contains("asimddp") ?: false
+
+    /**
+     * Why the Snapdragon variant cannot be offered on this
+     * device, or null when it genuinely can (v0.3.9). Two
+     * independent gates, one per failure the v0.2.2 finding
+     * taught: the Hexagon libraries need Qualcomm silicon at
+     * all, and the build's CPU library needs dot-product
+     * instructions whole Kryo generations lack. A disabled chip
+     * with its reason printed teaches more than a crash.
+     */
+    fun snapdragonBlockReason(): String? = when {
+        !isQualcommSoc() ->
+            "The Snapdragon backend needs a Qualcomm processor" +
+                (socManufacturer()?.let { " — this device's is made by $it" } ?: "") +
+                ", so it can't run here."
+        !cpuHasDotProduct() ->
+            "The Snapdragon backend's CPU library needs dot-product instructions (asimddp) " +
+                "this processor doesn't have — the server would crash the moment it loads."
+        else -> null
+    }
 
     fun rootDir(context: Context): File = File(context.filesDir, "backend")
 

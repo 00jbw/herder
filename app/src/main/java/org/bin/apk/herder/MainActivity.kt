@@ -2,10 +2,12 @@ package org.bin.apk.herder
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Paint
@@ -53,8 +55,10 @@ import org.bin.apk.herder.engine.PREF_KEY_SETTINGS_TIER
 import org.bin.apk.herder.engine.ServerLog
 import org.bin.apk.herder.engine.ServerService
 import org.bin.apk.herder.engine.ServerStatus
+import org.json.JSONObject
 import org.bin.apk.herder.ui.ChatClient
 import org.bin.apk.herder.ui.ChatMessage
+import org.bin.apk.herder.ui.StatusClient
 import org.bin.apk.herder.ui.TokenKind
 import java.io.File
 
@@ -84,6 +88,30 @@ class MainActivity : Activity() {
     private var logView: TextView? = null
     private var logRefresh: Runnable? = null
 
+    // Status tab views (rebuilt per show; kept for the poller). The
+    // generation counter retires in-flight polls when the tab is
+    // rebuilt or left, so a slow fetch can never write into a page
+    // that no longer exists.
+    private var statusRefresh: Runnable? = null
+    private var statusGeneration = 0
+    private var statusViews: StatusViews? = null
+
+    /** The loaded model's GGUF geometry, parsed once per model path
+     *  (the header walk is cheap, but not every-two-seconds cheap). */
+    @Volatile
+    private var statusGeometry: Pair<String, StatusClient.GgufGeometry?>? = null
+
+    /** The Status tab's live text blocks, recomposed wholesale on
+     *  every poll — the same arrangement as the Engine tab's log
+     *  tail, which also replaces its text rather than diffing it. */
+    private class StatusViews(
+        val server: TextView,
+        val context: TextView,
+        val defaults: TextView,
+        val rawProps: TextView?,
+        val rawSlots: TextView?,
+    )
+
     // Chat state (survives tab switches within the activity)
     private val chatMessages = mutableListOf<ChatMessage>()
     private var chatSending = false
@@ -111,7 +139,8 @@ class MainActivity : Activity() {
     private val backendListener: (BackendStatus) -> Unit = { if (currentTab == 0) showEngineTab() }
     private val serverListener: (ServerStatus) -> Unit = {
         if (currentTab == 0) showEngineTab()
-        if (currentTab == 2) refreshChatChrome()
+        if (currentTab == 3) refreshChatChrome()
+        if (currentTab == 2) showStatusTab()
     }
 
     companion object {
@@ -174,7 +203,7 @@ class MainActivity : Activity() {
         root.addView(header)
 
         val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tabButtons = listOf("Engine", "Models", "Chat").mapIndexed { index, title ->
+        tabButtons = listOf("Engine", "Models", "Status", "Chat").mapIndexed { index, title ->
             Button(this).apply {
                 text = title
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -182,6 +211,15 @@ class MainActivity : Activity() {
             }.also { tabRow.addView(it) }
         }
         root.addView(tabRow)
+        // Tab order (v0.3.9): Chat is always the rightmost tab, so
+        // its position never moves when the level changes — the
+        // working tabs (Engine, Models, Status) group to its left.
+        // The Status tab is Expert/Guru furniture (v0.3.8): at Basic
+        // the button isn't there at all. selectTab re-applies this
+        // whenever the operational level changes.
+        val tierNow = getSharedPreferences(PREFS, MODE_PRIVATE)
+            .getString(PREF_KEY_SETTINGS_TIER, "basic") ?: "basic"
+        tabButtons[2].visibility = if (tierNow != "basic") View.VISIBLE else View.GONE
 
         contentContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -202,6 +240,7 @@ class MainActivity : Activity() {
         EngineState.backendStatus.removeListener(backendListener)
         EngineState.serverStatus.removeListener(serverListener)
         stopLogRefresh()
+        stopStatusRefresh()
         scope.cancel()
         super.onDestroy()
     }
@@ -209,14 +248,24 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------- chrome
 
     private fun selectTab(index: Int) {
-        currentTab = index
+        val tier = getSharedPreferences(PREFS, MODE_PRIVATE)
+            .getString(PREF_KEY_SETTINGS_TIER, "basic") ?: "basic"
+        // The Status tab doesn't exist at Basic: a level change made
+        // while it is showing lands on the Engine tab instead, and
+        // the button's visibility follows the level from here (the
+        // level dialog rebuilds through this same call).
+        val target = if (index == 2 && tier == "basic") 0 else index
+        currentTab = target
         stopLogRefresh()
+        stopStatusRefresh()
+        tabButtons[2].visibility = if (tier != "basic") View.VISIBLE else View.GONE
         tabButtons.forEachIndexed { i, button ->
-            styleSelectable(button, i == index, tabStockBg(), Color.WHITE)
+            styleSelectable(button, i == target, tabStockBg(), Color.WHITE)
         }
-        when (index) {
+        when (target) {
             0 -> showEngineTab()
             1 -> showModelsTab()
+            2 -> showStatusTab()
             else -> showChatTab()
         }
     }
@@ -487,6 +536,13 @@ class MainActivity : Activity() {
                 // variant choice to offer while one is active: the
                 // Snapdragon variant always stays on the pinned build.
                 backendCard.addView(bodyText("Custom build $customTag is active (Standard only). Manage it under Settings — Expert.", 13f))
+            } else if (tier == "basic") {
+                // Variant choice is an Expert option (v0.3.9): at
+                // Basic the backend is the Standard build, full stop
+                // — no chips, nothing experimental to tap by
+                // accident. The `variant` field stays at the
+                // default, which is what the download button below
+                // installs.
             } else {
             // The install target starts at the default variant (the
             // `variant` activity field) and follows the user's chip
@@ -494,6 +550,7 @@ class MainActivity : Activity() {
             // installedVariant(): reinstalling whatever happens to be
             // installed once trapped the onn gate into re-downloading
             // the experimental Snapdragon tree (v0.2.3 fix).
+            val snapdragonBlock = Backend.snapdragonBlockReason()
             val chipRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(8), 0, dp(8))
@@ -503,7 +560,8 @@ class MainActivity : Activity() {
             Backend.VARIANTS.forEach { candidate ->
                 val chip = Button(this).apply {
                     text = candidate.label
-                    isEnabled = status !is BackendStatus.Working
+                    isEnabled = status !is BackendStatus.Working &&
+                        (candidate != Backend.SNAPDRAGON || snapdragonBlock == null)
                     setOnClickListener {
                         variant = candidate
                         chipButtons.forEachIndexed { i, b ->
@@ -519,6 +577,9 @@ class MainActivity : Activity() {
                 chipRow.addView(chip)
             }
             backendCard.addView(chipRow)
+            if (snapdragonBlock != null) {
+                backendCard.addView(bodyText(snapdragonBlock, 13f))
+            }
             }
 
             // While a custom build awaits its hash confirmation the
@@ -858,13 +919,20 @@ class MainActivity : Activity() {
         // Guru: show the full effective command line when extra
         // arguments are set, so what will actually run is never a
         // surprise (the values are this card's own current picks).
+        // The line is rendered from ServerService.fullCommand —
+        // the same construction the launch uses (v0.3.9): the
+        // hand-written copy this replaces had silently omitted
+        // --ui-agent for a whole release cycle.
         val extraArgs = prefs.getString(PREF_KEY_EXTRA_ARGS, "")?.trim().orEmpty()
         if (tier == "guru" && extraArgs.isNotEmpty()) {
             val installedNow = Backend.installedVariant(context)
             val commandText = if (installedNow != null && selectedModel != null) {
-                "Command: ${Backend.serverBinary(context, installedNow).absolutePath}" +
-                    " -m ${selectedModel.absolutePath}" +
-                    " --host ::1 --port ${ServerService.DEFAULT_PORT} -c $contextSize -t $threads --jinja $extraArgs"
+                "Command: " + ServerService.fullCommand(
+                    Backend.serverBinary(context, installedNow).absolutePath,
+                    selectedModel.absolutePath,
+                    ServerService.DEFAULT_PORT, contextSize, threads,
+                    ServerService.parseExtraArgs(extraArgs),
+                ).joinToString(" ")
             } else {
                 "Extra arguments: $extraArgs"
             }
@@ -947,7 +1015,7 @@ class MainActivity : Activity() {
         if (tier == "guru") {
             // ---- Guru: extra llama-server arguments
             settingsCard.addView(titleText("Extra server arguments"))
-            settingsCard.addView(bodyText("Appended after Herder's own arguments when the server starts. Herder always owns the binary, model, host, port, context, threads and --jinja — these can only add flags.", 13f))
+            settingsCard.addView(bodyText("Appended after Herder's own arguments when the server starts. Herder always owns the binary, model, host, port, context, threads, --jinja and --ui-agent — these can only add flags.", 13f))
             val argsInput = EditText(this).apply {
                 hint = "e.g. --flash-attn on"
                 setText(prefs.getString(PREF_KEY_EXTRA_ARGS, "") ?: "")
@@ -1033,6 +1101,252 @@ class MainActivity : Activity() {
         logRefresh?.let { mainHandler.removeCallbacks(it) }
         logRefresh = null
         logView = null
+    }
+
+    // ------------------------------------------------------------- status
+
+    /**
+     * The Status tab (v0.3.8, Expert and Guru — the tab button is
+     * hidden at Basic): the running server's own account of itself,
+     * read from its /props and /slots endpoints every two seconds
+     * while the tab is showing. Read-only by design: changing any of
+     * this still goes through the Engine tab's controls and a
+     * restart, which is where Herder's launch decisions live.
+     *
+     * The one figure the server does NOT publish is the KV cache in
+     * bytes; it is computed from the loaded model's GGUF metadata
+     * and the cache types in the extra arguments (f16 unless Guru
+     * overrode them), and shown only when every input is known.
+     */
+    private fun showStatusTab() {
+        if (currentTab != 2) return
+        stopStatusRefresh()
+        val generation = ++statusGeneration
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val tier = prefs.getString(PREF_KEY_SETTINGS_TIER, "basic") ?: "basic"
+        val page = pageColumn()
+        val server = EngineState.serverStatus.value
+
+        if (server !is ServerStatus.Running) {
+            val card = card()
+            card.addView(titleText("Status"))
+            card.addView(bodyText(when (server) {
+                ServerStatus.Stopped ->
+                    "The server is stopped. Start it on the Engine tab and this page shows its live state — window, slots, cache, and the defaults in force — read from the server itself."
+                is ServerStatus.Starting -> "The server is starting (${server.modelName})…"
+                is ServerStatus.Failed -> "The server failed to start: ${server.message}"
+                is ServerStatus.Running -> ""
+            }))
+            page.addView(card)
+            contentContainer.removeAllViews()
+            contentContainer.addView(scrollOf(page))
+            return
+        }
+
+        val serverCard = card()
+        serverCard.addView(titleText("Server"))
+        val serverBody = bodyText("Reading…")
+        serverCard.addView(serverBody)
+        page.addView(serverCard)
+
+        val contextCard = card()
+        contextCard.addView(titleText("Context and cache"))
+        val contextBody = bodyText("Reading…")
+        contextCard.addView(contextBody)
+        page.addView(contextCard)
+
+        val defaultsCard = card()
+        defaultsCard.addView(titleText("Server defaults"))
+        val defaultsBody = bodyText("Reading…")
+        defaultsCard.addView(defaultsBody)
+        defaultsCard.addView(bodyText("The server's own defaults, for clients that don't set theirs. Herder's Chat tab sets its own temperature and a token cap on every request.", 13f))
+        page.addView(defaultsCard)
+
+        var rawPropsView: TextView? = null
+        var rawSlotsView: TextView? = null
+        if (tier == "guru") {
+            val rawCard = card()
+            rawCard.addView(titleText("Raw responses"))
+            rawCard.addView(bodyText("GET /props", 13f))
+            rawPropsView = ink(TextView(this).apply {
+                typeface = Typeface.MONOSPACE
+                textSize = 11f
+                setTextIsSelectable(true)
+            })
+            rawCard.addView(rawPropsView)
+            rawCard.addView(bodyText("GET /slots", 13f))
+            rawSlotsView = ink(TextView(this).apply {
+                typeface = Typeface.MONOSPACE
+                textSize = 11f
+                setTextIsSelectable(true)
+            })
+            rawCard.addView(rawSlotsView)
+            page.addView(rawCard)
+        }
+        statusViews = StatusViews(serverBody, contextBody, defaultsBody, rawPropsView, rawSlotsView)
+
+        contentContainer.removeAllViews()
+        contentContainer.addView(scrollOf(page))
+
+        val port = server.port
+        val refresh = object : Runnable {
+            override fun run() {
+                if (generation != statusGeneration || currentTab != 2) return
+                Thread {
+                    val update = runCatching { readStatus(port, prefs) }
+                    mainHandler.post {
+                        if (generation != statusGeneration || currentTab != 2) return@post
+                        val views = statusViews ?: return@post
+                        update.onSuccess { state ->
+                            views.server.text = state.serverText
+                            views.context.text = state.contextText
+                            views.defaults.text = state.defaultsText
+                            views.rawProps?.text = state.propsJson
+                            views.rawSlots?.text = state.slotsJson
+                        }.onFailure { error ->
+                            views.server.text = "Couldn't read the server's status: ${error.message}"
+                        }
+                    }
+                }.apply { isDaemon = true }.start()
+                mainHandler.postDelayed(this, 2000)
+            }
+        }
+        statusRefresh = refresh
+        refresh.run()
+    }
+
+    /** One Status poll's result: plain text for the main thread. */
+    private data class StatusRead(
+        val serverText: String,
+        val contextText: String,
+        val defaultsText: String,
+        val propsJson: String,
+        val slotsJson: String,
+    )
+
+    /**
+     * One Status poll's fetching and arithmetic. Runs on a
+     * background thread. Every figure comes from the server's own
+     * response or from the GGUF header of the model it loaded —
+     * nothing is estimated from the model's name or size.
+     */
+    private fun readStatus(port: Int, prefs: SharedPreferences): StatusRead {
+        val props = StatusClient.fetchProps(port)
+        val slots = StatusClient.fetchSlots(port)
+
+        val settings = props.optJSONObject("default_generation_settings")
+        val params = settings?.optJSONObject("params")
+        val nCtx = settings?.optInt("n_ctx", 0) ?: 0
+        val modelPath = props.optString("model_path")
+        val modelName = modelPath.substringAfterLast('/').ifEmpty { "—" }
+        val buildInfo = props.optString("build_info").ifEmpty { "—" }
+        val totalSlots = props.optInt("total_slots", slots.length())
+
+        val serverText = buildString {
+            append("Model: $modelName\n")
+            append("Backend: $buildInfo\n")
+            append("Window: ${formatTokens(nCtx)} tokens\n")
+            append("Slots: $totalSlots")
+            if (props.optBoolean("is_sleeping")) append("\nState: sleeping")
+        }
+
+        // Slots, one line each. The endpoint reports a slot's window
+        // and whether it is working, plus how much the CURRENT task
+        // has generated — not how full the window is, so no fill
+        // figure is shown: a bar built on n_decoded would be a
+        // prompt-blind guess dressed as a measurement.
+        val slotLines = mutableListOf<String>()
+        var slotCtx = nCtx
+        for (i in 0 until slots.length()) {
+            val slot = slots.optJSONObject(i) ?: continue
+            if (i == 0) slotCtx = slot.optInt("n_ctx", nCtx)
+            val decoded = slot.optJSONObject("next_token")?.optInt("n_decoded", 0) ?: 0
+            slotLines.add(
+                if (slot.optBoolean("is_processing")) {
+                    "Slot ${slot.optInt("id", i)}: processing — ${formatTokens(decoded)} tokens generated by the current task"
+                } else {
+                    "Slot ${slot.optInt("id", i)}: idle"
+                },
+            )
+        }
+
+        // Cache types come from the launch arguments: f16 unless the
+        // Guru extra arguments named something else — they are the
+        // only place a cache type can be set, as Herder's managed
+        // arguments don't carry one.
+        val extraArgs = (prefs.getString(PREF_KEY_EXTRA_ARGS, "") ?: "")
+            .split(Regex("\\s+")).filter { it.isNotEmpty() }
+        fun cacheType(flag: String): String {
+            val at = extraArgs.indexOf(flag)
+            if (at >= 0 && at + 1 < extraArgs.size) return extraArgs[at + 1]
+            return extraArgs.firstOrNull { it.startsWith("$flag=") }?.substringAfter('=') ?: "f16"
+        }
+        val typeK = cacheType("--cache-type-k")
+        val typeV = cacheType("--cache-type-v")
+
+        val geometry = if (modelPath.isNotEmpty()) {
+            val cached = statusGeometry
+            if (cached != null && cached.first == modelPath) {
+                cached.second
+            } else {
+                StatusClient.readGeometry(File(modelPath)).also {
+                    statusGeometry = modelPath to it
+                }
+            }
+        } else {
+            null
+        }
+
+        val memory = ActivityManager.MemoryInfo()
+        (getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(memory)
+
+        val contextText = buildString {
+            slotLines.forEach { append(it).append('\n') }
+            val kv = geometry?.let { StatusClient.kvCacheBytes(it, slotCtx, typeK, typeV) }
+            when {
+                geometry == null ->
+                    append("KV cache: size unavailable — the model's GGUF metadata couldn't be read.\n")
+                kv == null ->
+                    append("KV cache: size unavailable — unknown cache type ($typeK / $typeV).\n")
+                else -> {
+                    val perToken = kv / maxOf(slotCtx, 1)
+                    append("KV cache: ${Models.formatBytes(kv)} for one full ${formatTokens(slotCtx)}-token window (${Models.formatBytes(perToken)} per token, K $typeK / V $typeV)\n")
+                }
+            }
+            append("Device RAM: ${Models.formatBytes(memory.totalMem)} total · ${Models.formatBytes(memory.availMem)} available")
+        }
+
+        val defaultsText = if (params == null) {
+            "—"
+        } else {
+            buildString {
+                append("Temperature ${fmt2(params.optDouble("temperature"))} · Top K ${params.optInt("top_k")} · Top P ${fmt2(params.optDouble("top_p"))} · Min P ${fmt2(params.optDouble("min_p"))}\n")
+                append("Repeat penalty ${fmt2(params.optDouble("repeat_penalty"))} (last ${params.optInt("repeat_last_n")})\n")
+                append("DRY multiplier ${fmt2(params.optDouble("dry_multiplier"))} · base ${fmt2(params.optDouble("dry_base"))}")
+            }
+        }
+
+        // The raw props carry the model's whole chat template —
+        // tens of KB that are not status. The Guru raw view gets
+        // everything else verbatim, with the template's size noted
+        // where it stood.
+        val rawProps = JSONObject(props.toString())
+        if (rawProps.has("chat_template")) {
+            rawProps.put("chat_template", "<omitted — ${props.optString("chat_template").length} chars>")
+        }
+
+        return StatusRead(serverText, contextText, defaultsText, rawProps.toString(2), slots.toString(2))
+    }
+
+    private fun formatTokens(count: Int): String = String.format("%,d", count)
+
+    private fun fmt2(value: Double): String = String.format("%.2f", value)
+
+    private fun stopStatusRefresh() {
+        statusRefresh?.let { mainHandler.removeCallbacks(it) }
+        statusRefresh = null
+        statusViews = null
+        statusGeneration++
     }
 
     // ------------------------------------------------------------- models
@@ -1200,7 +1514,7 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------- chat
 
     private fun showChatTab() {
-        if (currentTab != 2) return
+        if (currentTab != 3) return
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -1324,7 +1638,7 @@ class MainActivity : Activity() {
             if (kind == TokenKind.REASONING) reasoningIndex = created else contentIndex = created
             // Rebuild so the new card exists; the caller re-fetches
             // its bubble by index afterwards.
-            if (currentTab == 2) rebuildChatList()
+            if (currentTab == 3) rebuildChatList()
             return created
         }
         fun bubbleAt(index: Int): TextView? {
@@ -1391,7 +1705,7 @@ class MainActivity : Activity() {
                     bubbleAt(index)?.text = updated.content
                 }
                 chatSending = false
-                if (currentTab == 2) rebuildChatList()
+                if (currentTab == 3) rebuildChatList()
                 refreshChatChrome()
             },
         )

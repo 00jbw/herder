@@ -132,24 +132,13 @@ class ServerService : Service() {
                 // host, port, context, threads, --jinja and
                 // --ui-agent — the extras can only add flags. A
                 // repeated flag is llama-server's own affair, exactly
-                // as on a hand-typed command line.
-                //
-                // --ui-agent restores Llama Chat's agent mode, which
-                // llama.cpp v1.1.0 gates off by default: browser-side
-                // tools and MCP servers the browser reaches itself,
-                // nothing enabled on the server.
-                val extraArgs = prefs.getString(PREF_KEY_EXTRA_ARGS, "")
-                    ?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: emptyList()
-                val command = listOf(
-                    binary.absolutePath,
-                    "-m", model.absolutePath,
-                    "--host", "::1",
-                    "--port", port.toString(),
-                    "-c", contextSize.toString(),
-                    "-t", threads.toString(),
-                    "--jinja",
-                    "--ui-agent",
-                ) + extraArgs
+                // as on a hand-typed command line. The command is
+                // built by fullCommand below — the single source the
+                // Engine tab's Guru display also renders from.
+                val extraArgs = parseExtraArgs(prefs.getString(PREF_KEY_EXTRA_ARGS, ""))
+                val command = fullCommand(
+                    binary.absolutePath, model.absolutePath, port, contextSize, threads, extraArgs,
+                )
 
                 val backendDir = binary.parentFile!!
                 val builder = ProcessBuilder(command)
@@ -365,5 +354,47 @@ class ServerService : Service() {
 
         fun stopIntent(context: Context): Intent =
             Intent(context, ServerService::class.java).apply { action = ACTION_STOP }
+
+        /** Split the Guru extra-arguments preference into tokens. */
+        fun parseExtraArgs(raw: String?): List<String> =
+            raw?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: emptyList()
+
+        /**
+         * The arguments Herder manages, in launch order.
+         *
+         * --ui-agent restores Llama Chat's agent mode, which
+         * llama.cpp v1.1.0 gates off by default: browser-side
+         * tools and MCP servers the browser reaches itself,
+         * nothing enabled on the server.
+         */
+        fun managedArgs(modelPath: String, port: Int, contextSize: Int, threads: Int): List<String> =
+            listOf(
+                "-m", modelPath,
+                "--host", "::1",
+                "--port", port.toString(),
+                "-c", contextSize.toString(),
+                "-t", threads.toString(),
+                "--jinja",
+                "--ui-agent",
+            )
+
+        /**
+         * The full effective command: the binary, the managed
+         * arguments, then the Guru extras. This is the SINGLE
+         * source both the launch above and the Engine tab's Guru
+         * command-line display are built from — the display once
+         * kept a hand-written copy that silently omitted
+         * --ui-agent for a whole release cycle (found by Brian in
+         * v0.3.7; single-sourced in v0.3.9 so the two can never
+         * diverge again).
+         */
+        fun fullCommand(
+            binaryPath: String,
+            modelPath: String,
+            port: Int,
+            contextSize: Int,
+            threads: Int,
+            extraArgs: List<String>,
+        ): List<String> = listOf(binaryPath) + managedArgs(modelPath, port, contextSize, threads) + extraArgs
     }
 }
